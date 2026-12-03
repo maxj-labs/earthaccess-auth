@@ -1,34 +1,35 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "earthaccess-auth[icechunk]>=0.4",
+#     "earthaccess-auth>=0.4",
 #     "icechunk>=2.2.2",
-#     "zarr>=3",
+#     "xarray",
+#     "dask",
 # ]
 # ///
-"""Read a virtual Icechunk store from a thread pool.
+"""Compute a time series from a virtual Icechunk store with dask threads.
 
 The store is the TEMPO NO2 L3 V04 virtual store on Source Cooperative
 (https://source.coop/pangeo/tempo-virtual-icechunk). The store itself is
-public. Its chunks are byte ranges of the original granules in NASA's
-`asdc-prod-protected` bucket, which needs Earthdata Login.
+public. Its chunks are byte ranges of the original granules at NASA's
+ASDC, which need Earthdata Login.
 
-No thread gets AWS credentials. The repository holds a credential
-function, and Icechunk calls it again when the credentials expire. Run
-this in us-west-2: the temporary credentials only work there.
+You don't manage threads or credentials here. `chunks={}` makes each
+variable a dask array, and dask's default scheduler reads the chunks from
+a thread pool. The repository holds the authorization, and all threads
+read through it.
+
+This reads the chunks over HTTPS with a bearer token, so it runs
+anywhere. The token is a fixed header: open the store again when the
+token expires.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-
 import icechunk
-import numpy as np
-import zarr
+import xarray as xr
 
 import earthaccess_auth
-from earthaccess_auth.adapters.icechunk import earthdata_containers_credentials
 
-# Log in once, in the main thread, before any worker starts.
-earthaccess_auth.set_default_auth(earthaccess_auth.login())
+token = earthaccess_auth.login().token["access_token"]
 
 # The store on Source Cooperative needs no credentials.
 storage = icechunk.s3_storage(
@@ -39,31 +40,35 @@ storage = icechunk.s3_storage(
 )
 repo = icechunk.Repository.open(storage)
 
-# The repository's config says which buckets hold its chunks. This gives
-# each Earthdata bucket a credential function that refreshes itself.
+# The store's references are relative to a container named "asdc", which
+# points at S3. Replace it with one that points at ASDC's HTTPS endpoint.
+https_prefix = "https://data.asdc.earthdata.nasa.gov/asdc-prod-protected/"
+config = repo.config
+config.set_virtual_chunk_container(
+    icechunk.VirtualChunkContainer(
+        https_prefix,
+        icechunk.http_store(headers={"Authorization": f"Bearer {token}"}),
+        name="asdc",
+    )
+)
 repo = repo.reopen(
-    authorize_virtual_chunk_access=earthdata_containers_credentials(repo)
+    config=config,
+    authorize_virtual_chunk_access=icechunk.containers_credentials(
+        {https_prefix: icechunk.credentials.HttpAccess}
+    ),
 )
 
-store = repo.readonly_session("main").store
-no2 = zarr.open_array(store, path="vertical_column_troposphere", mode="r")
+ds = xr.open_zarr(repo.readonly_session("main").store, consolidated=False, chunks={})
 
-# A box over the north-eastern United States.
-lat = np.asarray(zarr.open_array(store, path="latitude", mode="r")[:])
-lon = np.asarray(zarr.open_array(store, path="longitude", mode="r")[:])
-rows = slice(*np.searchsorted(lat, [38.0, 43.0]))
-cols = slice(*np.searchsorted(lon, [-78.0, -70.0]))
+# Mean tropospheric NO2 over the north-eastern United States for the last
+# 48 scans. Nothing is read until compute().
+no2 = (
+    ds["vertical_column_troposphere"]
+    .isel(time=slice(-48, None))
+    .sel(latitude=slice(38, 43), longitude=slice(-78, -70))
+    .mean(["latitude", "longitude"])
+    .compute()
+)
 
-steps = range(no2.shape[0] - 24, no2.shape[0])
-
-
-def mean_no2(step: int) -> float:
-    """Read one time step of the box and return the mean of its valid cells."""
-    data = np.asarray(no2[step, rows, cols])
-    valid = data[data != no2.fill_value]
-    return float(valid.mean()) if valid.size else float("nan")
-
-
-with ThreadPoolExecutor(max_workers=8) as pool:
-    for step, mean in zip(steps, pool.map(mean_no2, steps), strict=True):
-        print(step, f"{mean:.3e} molecules/cm^2")
+for time, value in zip(no2["time"].values, no2.values, strict=True):
+    print(str(time)[:16], f"{value:.2e} molecules/cm^2")

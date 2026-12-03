@@ -1,16 +1,30 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["earthaccess-auth[obstore]"]
+# dependencies = [
+#     "earthaccess-auth[obstore]",
+#     "obspec-utils",
+#     "xarray",
+#     "h5netcdf",
+#     "h5py",
+# ]
 # ///
-"""Read from many granules in a thread pool with one shared obstore store.
+"""Open one NetCDF file per year in a thread pool and reduce each to a number.
 
-The threads share the store, and the store holds a credential provider,
-not a credentials dict. So no thread carries AWS credentials of its own,
-and a job that runs for longer than an hour keeps working.
+Daymet has one file per year and variable. Each task fetches a file from
+S3, opens it with xarray, and computes the mean annual precipitation of
+Puerto Rico. The fetches run at the same time, and they take most of the
+time.
+
+The threads share one obstore store. The store holds a credential
+provider, not credentials, so no thread carries AWS credentials and a
+long job keeps working after the first credentials expire. Run this in
+us-west-2: the temporary credentials only work there.
 """
 
 from concurrent.futures import ThreadPoolExecutor
 
+import xarray as xr
+from obspec_utils.readers import EagerStoreReader
 from obstore.store import S3Store
 
 import earthaccess_auth
@@ -25,17 +39,18 @@ store = S3Store(
     credential_provider=EarthdataS3CredentialProvider.for_bucket(bucket),
 )
 
-paths = [
-    f"daymet/Daymet_Daily_V4R1/data/daymet_v4_daily_pr_dayl_{year}.nc"
-    for year in range(1950, 1958)
-]
+years = range(1995, 2025)
 
 
-def read_header(path: str) -> bytes:
-    """Read the first 8 bytes of one granule."""
-    return bytes(store.get_range(path, start=0, end=8))
+def annual_precipitation(year: int) -> float:
+    """Return the mean annual precipitation of Puerto Rico in mm."""
+    path = f"daymet/Daymet_Daily_V4R1/data/daymet_v4_daily_pr_prcp_{year}.nc"
+    reader = EagerStoreReader(store, path)
+    with xr.open_dataset(reader, engine="h5netcdf") as ds:
+        total = ds["prcp"].sum("time", min_count=1)
+        return float(total.mean())
 
 
 with ThreadPoolExecutor(max_workers=8) as pool:
-    for path, header in zip(paths, pool.map(read_header, paths), strict=True):
-        print(path, header)
+    for year, mm in zip(years, pool.map(annual_precipitation, years), strict=True):
+        print(year, f"{mm:.0f} mm")
