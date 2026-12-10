@@ -122,8 +122,4 @@ work only there.
 Processes are different from threads. A manager holds locks, so you can't
 pickle it and send it to a
 [`ProcessPoolExecutor`][concurrent.futures.ProcessPoolExecutor] or a Dask
-worker. An `EarthdataS3CredentialProvider` without a `manager` argument
-can be pickled. In the other process it uses that process's
-[`default_manager`][earthaccess_auth.default_manager], which logs in from
-`EARTHDATA_TOKEN`, from `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD`, or
-from `.netrc`.
+worker. See [Read data from multiple processes](read-from-processes.md).
